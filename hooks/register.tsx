@@ -10,17 +10,92 @@ const notes = atom({ plugin: 'open-in-obsidian', key: 'notes' } as const, [], {
   shape: 'notes-2',
 })
 
-// Vault notes each other tool call (Bash, MCP tools, subagents) created or changed, by tool_use_id.
+// Vault notes each tool call other than Write/Edit (Bash, MCP tools, Agent) created or changed, by tool_use_id.
 const changes = atom({ plugin: 'open-in-obsidian', key: 'changes' } as const, {}, {
   shape: 'changes-1',
 })
 
-// Tools that never write vault notes, or that the Write/Edit hooks already cover: no scan after them.
+// Tools that never write vault notes: no scan after them. A subagent's notes are its own calls'.
 const SKIP = new Set([
   'Write', 'Edit', 'Read', 'Glob', 'Grep', 'LS', 'WebFetch', 'WebSearch', 'ToolSearch',
   'AskUserQuestion', 'Skill', 'ReadNotifications', 'TodoWrite', 'EnterPlanMode', 'ExitPlanMode',
+  'Agent', 'Task',
 ])
 const SKIP_PREFIXES = ['mcp__ccd_', 'mcp__Claude_Browser__', 'mcp__visualize__']
+
+// A call that can write notes: when it ran (no `until` while it runs, or runs in the background),
+// what it was asked, the rows its notes go under, and the notes credited to it.
+type Call = { since: number; until?: number; input: string; rows: string[]; claimed: Set<string> }
+
+// The calls of the last ten minutes, by tool_use_id: what tells parallel calls' notes apart.
+const calls = new Map<string, Call>()
+// Background commands by task id, until their completion notice.
+const background = new Map<string, Call>()
+// Each subagent's rows: its own Agent call's and those of the agents above it, by agentId.
+const agentRows = new Map<string, string[]>()
+
+function rowsOf(agentId: string | undefined): string[] {
+  return agentId === undefined ? [] : (agentRows.get(agentId) ?? [])
+}
+
+function startCall(id: string, input: unknown, rows: string[]): Call {
+  const now = Date.now()
+  for (const [old, c] of calls) if (c.until !== undefined && c.until < now - 600_000) calls.delete(old)
+  const call: Call = { since: now, input: JSON.stringify(input), rows, claimed: new Set() }
+  calls.set(id, call)
+  return call
+}
+
+function names(call: Call, file: string): boolean {
+  return call.input.includes(noteName(file))
+}
+
+// The notes a call made, of those changed while it ran. A note a call running at the same time
+// names, or was already credited with, is that call's, unless this call names it too.
+function ownedBy(call: Call, found: TouchedNote[]): TouchedNote[] {
+  const end = call.until ?? Date.now()
+  const others = [...calls.values()].filter(
+    c => c !== call && c.since <= end && (c.until ?? Infinity) >= call.since,
+  )
+  return found.filter(n => names(call, n.file) || !others.some(c => names(c, n.file) || c.claimed.has(n.file)))
+}
+
+// Credits notes to a call: a button under each of its rows, and a line in the /obsidian list.
+async function credit($: EngineInterface, call: Call, touched: TouchedNote[]): Promise<void> {
+  if (touched.length === 0) return
+  for (const n of touched) call.claimed.add(n.file)
+  if (call.rows.length > 0) {
+    await update($, changes, all => {
+      const next = { ...all }
+      for (const row of call.rows) {
+        const merged = [...(next[row] ?? []), ...touched.map(({ file, vaultRoot }) => ({ file, vaultRoot }))]
+        delete next[row]
+        next[row] = [...new Map(merged.map(n => [n.file, n])).values()]
+      }
+      return Object.fromEntries(Object.entries(next).slice(-200))
+    })
+  }
+  await update($, notes, list => touched.reduce(remember, list))
+  $.ui.log(`credited ${touched.map(n => n.file).join(', ')} to ${call.rows.join(', ')}`, { to: 'debug' })
+}
+
+// Every vault note changed since `since`, once each.
+async function scan($: EngineInterface, since: number): Promise<TouchedNote[]> {
+  const known = (await read($, notes)).map(n => n.vaultRoot)
+  const vaults = [...new Set([...(await registeredVaults($)), ...known])]
+  const found = (await Promise.all(vaults.map(v => changedSince($, v, since)))).flat()
+  return [...new Map(found.map(n => [n.file, n])).values()]
+}
+
+// A background command's completion notice names its task id: credit what it changed meanwhile.
+async function settleBackground($: EngineInterface, text: string): Promise<void> {
+  for (const [taskId, call] of background) {
+    if (!text.includes(taskId)) continue
+    background.delete(taskId)
+    call.until = Date.now()
+    await credit($, call, ownedBy(call, await scan($, call.since)))
+  }
+}
 
 // The folders a vault scan never enters.
 const PRUNED = ['.obsidian', '.trash', '.git', 'node_modules']
@@ -106,61 +181,69 @@ export const register: Register = on => {
     return { text: 'Obsidian panel opened.' }
   })
 
-  on('tool.call', { tool: 'Write' }, async ($, e, next) => {
-    const ran = await next(e)
-    if (ran.deny !== undefined || ran.isError === true) return ran
-    try {
-      const vaultRoot = await findVault($, e.file_path)
-      if (vaultRoot !== undefined) {
-        const note: TouchedNote = { file: e.file_path, vaultRoot, action: 'created', at: Date.now() }
-        await update($, notes, list => remember(list, note))
+  // Write and Edit name their note: its row draws the button from the input. A subagent's call
+  // also credits the note to the Agent rows above it.
+  for (const tool of ['Write', 'Edit'] as const) {
+    on('tool.call', { tool }, async ($, e, next) => {
+      const call = startCall(e.tool_use_id, e, rowsOf(e.agentId))
+      const ran = await next(e)
+      call.until = Date.now()
+      if (ran.deny !== undefined || ran.isError === true) return ran
+      try {
+        const vaultRoot = await findVault($, e.file_path)
+        if (vaultRoot !== undefined) {
+          const action = tool === 'Write' ? 'created' : 'edited'
+          await credit($, call, [{ file: e.file_path, vaultRoot, action, at: Date.now() }])
+        }
+      } catch {
+        // The list is a convenience; never let it fail the write itself.
       }
-    } catch {
-      // The list is a convenience; never let it fail the write itself.
-    }
-    return ran
-  }).catch(($, e, next) => next(e))
-
-  on('tool.call', { tool: 'Edit' }, async ($, e, next) => {
-    const ran = await next(e)
-    if (ran.deny !== undefined || ran.isError === true) return ran
-    try {
-      const vaultRoot = await findVault($, e.file_path)
-      if (vaultRoot !== undefined) {
-        const note: TouchedNote = { file: e.file_path, vaultRoot, action: 'edited', at: Date.now() }
-        await update($, notes, list => remember(list, note))
-      }
-    } catch {
-      // The list is a convenience; never let it fail the edit itself.
-    }
-    return ran
-  }).catch(($, e, next) => next(e))
+      return ran
+    }).catch(($, e, next) => next(e))
+  }
 
   // Any other tool that can write files: scan the vaults for notes changed while it ran.
   on('tool.call', async ($, e, next) => {
     if (SKIP.has(e.tool) || SKIP_PREFIXES.some(prefix => e.tool.startsWith(prefix))) return next(e)
-    const since = Date.now()
+    const call = startCall(e.tool_use_id, e, [e.tool_use_id, ...rowsOf(e.agentId)])
     const ran = await next(e)
-    if (ran.deny !== undefined) return ran
+    if (ran.deny !== undefined) {
+      call.until = Date.now()
+      return ran
+    }
     try {
-      const known = (await read($, notes)).map(n => n.vaultRoot)
-      const vaults = [...new Set([...(await registeredVaults($)), ...known])]
-      const found = (await Promise.all(vaults.map(v => changedSince($, v, since)))).flat()
-      // One button per note, however many times the call touched it.
-      const touched = [...new Map(found.map(n => [n.file, n])).values()]
-      if (touched.length > 0) {
-        await update($, changes, all => {
-          const kept = Object.entries(all).slice(-199)
-          return { ...Object.fromEntries(kept), [e.tool_use_id]: touched }
-        })
-        await update($, notes, list => touched.reduce(remember, list))
-        $.ui.log(`${e.tool} changed ${touched.map(n => n.file).join(', ')}`, { to: 'debug' })
-      }
+      // A background command (run that way, or sent there with Ctrl+B) keeps running: it stays
+      // open, and its completion notice credits the rest.
+      const taskId = (ran.result as { backgroundTaskId?: unknown } | undefined)?.backgroundTaskId
+      if (typeof taskId === 'string') background.set(taskId, call)
+      else call.until = Date.now()
+      await credit($, call, ownedBy(call, await scan($, call.since)))
     } catch (error) {
       // The buttons are a convenience; never let a scan fail the call itself.
       $.ui.log(`vault scan after ${e.tool} failed: ${String(error)}`, { to: 'debug' })
     }
     return ran
+  }).catch(($, e, next) => next(e))
+
+  // A subagent's notes go under the Agent call that started it, background or not.
+  on('agent.spawn', async ($, e, next) => {
+    const spawned = await next(e)
+    if ('agentId' in spawned && typeof spawned.agentId === 'string' && e.tool_use_id !== '') {
+      agentRows.set(spawned.agentId, [e.tool_use_id, ...rowsOf(e.parentAgentId)])
+    }
+    return spawned
+  }).catch(($, e, next) => next(e))
+
+  on('prompt.submit', async ($, e, next) => {
+    if (e.origin.kind === 'task-notification' && background.size > 0) {
+      await settleBackground($, e.text).catch(() => undefined)
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  on('turn.start', async ($, e, next) => {
+    if (background.size > 0) await settleBackground($, e.text).catch(() => undefined)
+    return next(e)
   }).catch(($, e, next) => next(e))
 
   // Inline: an "Open in Obsidian" button under each finished row that created or changed a vault note.

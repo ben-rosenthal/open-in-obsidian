@@ -40,15 +40,17 @@ When Claude edits a note, the mod finds the vault that holds it and builds Obsid
 
 For tools other than Write and Edit, the mod can't tell from the command which files it touched, so it looks instead. It notes the time before the tool runs; afterwards it runs one `find` over each vault Obsidian knows about (from Obsidian's own vault list) for markdown files whose modified or changed time falls after that moment. Checking the changed time too catches `mv`, which keeps a file's modified time. On a vault of about 2,300 notes this takes under a tenth of a second. Read-only tools (Read, Grep, Glob, web search and the like) skip the check.
 
-Known gaps:
+A few cases need more than that one check:
 
-- A background shell command or background subagent returns before it finishes writing, so its changes get no button.
-- If Obsidian Sync, or you in Obsidian, change a note while a tool is running, that note gets a button too.
-- Two tools running at the same moment may each show the other's notes.
+- **Background commands:** a command Claude runs in the background (or that you send there with Ctrl+B) keeps writing after its row finishes. The mod waits for its completion notice and then credits it with the notes changed since it started.
+- **Subagents:** every note a subagent changes, by any tool, also gets a button under the Agent row that started it, including background subagents and subagents started by other subagents.
+- **Tools running at the same moment:** each note goes to the call whose input names it (the note's file name). A note no call names goes to every call that could have made it.
+
+What it still can't tell apart: a note that Obsidian Sync, or you in Obsidian, change while a tool is running gets a button too, unless another call names it. Nothing on the Mac records which program wrote a file without admin-level auditing, so the mod has no way to know.
 
 ## Changelog
 
-- **0.3.0:** buttons for notes changed by any tool, not just Write and Edit (shell commands, the Obsidian CLI, MCP tools, subagents), and the `/obsidian` panel lists them too.
+- **0.3.0:** buttons for notes changed by any tool, not just Write and Edit (shell commands, the Obsidian CLI, MCP tools, subagents, background commands), each credited to the call that made it when several run at once, and the `/obsidian` panel lists them too.
 
 ## License
 
