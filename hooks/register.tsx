@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { TouchedNote } from '../types'
+import type { TouchedNote, ToolChanges } from '../types'
 
 const PANE = 'obsidian-notes'
 const TITLE = 'Obsidian'
@@ -9,6 +9,58 @@ const TITLE = 'Obsidian'
 const notes = atom({ plugin: 'open-in-obsidian', key: 'notes' } as const, [], {
   shape: 'notes-2',
 })
+
+// Vault notes each other tool call (Bash, MCP tools, subagents) created or changed, by tool_use_id.
+const changes = atom({ plugin: 'open-in-obsidian', key: 'changes' } as const, {}, {
+  shape: 'changes-1',
+})
+
+// Tools that never write vault notes, or that the Write/Edit hooks already cover: no scan after them.
+const SKIP = new Set([
+  'Write', 'Edit', 'Read', 'Glob', 'Grep', 'LS', 'WebFetch', 'WebSearch', 'ToolSearch',
+  'AskUserQuestion', 'Skill', 'ReadNotifications', 'TodoWrite', 'EnterPlanMode', 'ExitPlanMode',
+])
+const SKIP_PREFIXES = ['mcp__ccd_', 'mcp__Claude_Browser__', 'mcp__visualize__']
+
+// The folders a vault scan never enters.
+const PRUNED = ['.obsidian', '.trash', '.git', 'node_modules']
+
+// The vaults Obsidian knows about, from its own registry; read once per load.
+let registered: Promise<string[]> | undefined
+function registeredVaults($: EngineInterface): Promise<string[]> {
+  registered ??= (async () => {
+    const home = await $.env.get('HOME')
+    if (home === undefined) return []
+    const text = await $.fs.read(`${home}/Library/Application Support/obsidian/obsidian.json`)
+    const { vaults } = JSON.parse(text) as { vaults?: Record<string, { path?: string }> }
+    const paths = Object.values(vaults ?? {}).flatMap(v => (typeof v.path === 'string' ? [v.path] : []))
+    const present = await Promise.all(paths.map(path => $.fs.exists(`${path}/.obsidian`)))
+    return paths.filter((_, i) => present[i])
+  })().catch(() => [])
+  return registered
+}
+
+// The notes in a vault created, changed or moved since `since` (ms). `find` narrows to the last
+// few seconds by mtime or ctime (a `mv` keeps the mtime but sets the ctime), and `stat` gives the
+// sub-second times the cut is made on. All count as edited: `sed -i` writes a new file, so a
+// birth time cannot tell a new note from a changed one.
+async function changedSince($: EngineInterface, vaultRoot: string, since: number): Promise<TouchedNote[]> {
+  const seconds = Math.ceil((Date.now() - since) / 1000) + 1
+  const pruned = PRUNED.flatMap((name, i) => (i === 0 ? ['-name', name] : ['-o', '-name', name]))
+  const { stdout } = await $.process.run([
+    'find', vaultRoot, '(', ...pruned, ')', '-prune', '-o', '-type', 'f', '-name', '*.md',
+    '(', '-mtime', `-${seconds}s`, '-o', '-ctime', `-${seconds}s`, ')',
+    '-exec', 'stat', '-f', '%Fm %Fc %N', '{}', '+',
+  ])
+  const found: TouchedNote[] = []
+  for (const line of stdout.split('\n')) {
+    const match = /^(\S+) (\S+) (\/.+\.md)$/.exec(line)
+    if (match === null) continue
+    if (Math.max(Number(match[1]), Number(match[2])) * 1000 < since) continue
+    found.push({ file: match[3], vaultRoot, action: 'edited', at: Date.now() })
+  }
+  return found
+}
 
 // The vault that holds a markdown file: the nearest folder above it with an .obsidian folder.
 // Notes inside .obsidian itself, and files outside any vault, have none.
@@ -27,6 +79,10 @@ function obsidianUri(vaultRoot: string, filePath: string): string {
   const vault = vaultRoot.slice(vaultRoot.lastIndexOf('/') + 1)
   const file = filePath.slice(vaultRoot.length + 1).replace(/\.md$/, '')
   return `obsidian://open?vault=${encodeURIComponent(vault)}&file=${encodeURIComponent(file)}`
+}
+
+function noteName(filePath: string): string {
+  return filePath.slice(filePath.lastIndexOf('/') + 1).replace(/\.md$/, '')
 }
 
 // Newest first, one row per note; a note created earlier this session stays 'created'.
@@ -80,29 +136,65 @@ export const register: Register = on => {
     return ran
   }).catch(($, e, next) => next(e))
 
-  // Inline: an "Open in Obsidian" button under each finished Write/Edit row for a vault note.
+  // Any other tool that can write files: scan the vaults for notes changed while it ran.
+  on('tool.call', async ($, e, next) => {
+    if (SKIP.has(e.tool) || SKIP_PREFIXES.some(prefix => e.tool.startsWith(prefix))) return next(e)
+    const since = Date.now()
+    const ran = await next(e)
+    if (ran.deny !== undefined) return ran
+    try {
+      const known = (await read($, notes)).map(n => n.vaultRoot)
+      const vaults = [...new Set([...(await registeredVaults($)), ...known])]
+      const found = (await Promise.all(vaults.map(v => changedSince($, v, since)))).flat()
+      // One button per note, however many times the call touched it.
+      const touched = [...new Map(found.map(n => [n.file, n])).values()]
+      if (touched.length > 0) {
+        await update($, changes, all => {
+          const kept = Object.entries(all).slice(-199)
+          return { ...Object.fromEntries(kept), [e.tool_use_id]: touched }
+        })
+        await update($, notes, list => touched.reduce(remember, list))
+        $.ui.log(`${e.tool} changed ${touched.map(n => n.file).join(', ')}`, { to: 'debug' })
+      }
+    } catch (error) {
+      // The buttons are a convenience; never let a scan fail the call itself.
+      $.ui.log(`vault scan after ${e.tool} failed: ${String(error)}`, { to: 'debug' })
+    }
+    return ran
+  }).catch(($, e, next) => next(e))
+
+  // Inline: an "Open in Obsidian" button under each finished row that created or changed a vault note.
   on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
     const own = await next(e)
-    const { tool, input, isRunning, isErrored } = e.props
-    if ((tool !== 'Write' && tool !== 'Edit') || isRunning || isErrored) return own
-    const filePath = (input as { file_path?: unknown } | null)?.file_path
-    if (typeof filePath !== 'string') return own
-    const vaultRoot = await findVault($, filePath)
-    if (vaultRoot === undefined) return own
+    const { tool, tool_use_id, input, isRunning, isErrored } = e.props
+    if (isRunning) return own
+
+    let touched: ToolChanges = []
+    if (tool === 'Write' || tool === 'Edit') {
+      const filePath = (input as { file_path?: unknown } | null)?.file_path
+      if (isErrored || typeof filePath !== 'string') return own
+      const vaultRoot = await findVault($, filePath)
+      if (vaultRoot !== undefined) touched = [{ file: filePath, vaultRoot }]
+    } else {
+      touched = (await read($, changes))[tool_use_id] ?? []
+    }
+    if (touched.length === 0) return own
 
     const { Box, Button } = $.ui.resolve(e)
     return (
       <Box flexDirection="column">
         {own}
-        <Box>
-          <Button
-            key={`open-${e.requestId}`}
-            label="Open in Obsidian"
-            variant="secondary"
-            onPress={() => {
-              void $.process.run(['open', obsidianUri(vaultRoot, filePath)])
-            }}
-          />
+        <Box flexDirection="row" flexWrap="wrap" gap={1}>
+          {touched.map(({ file, vaultRoot }) => (
+            <Button
+              key={`open-${e.requestId}-${file}`}
+              label={touched.length === 1 ? 'Open in Obsidian' : `Open ${noteName(file)} in Obsidian`}
+              variant="secondary"
+              onPress={() => {
+                void $.process.run(['open', obsidianUri(vaultRoot, file)])
+              }}
+            />
+          ))}
         </Box>
       </Box>
     )
@@ -119,7 +211,7 @@ export const register: Register = on => {
           <Box flexDirection="column">
             <Button
               key={note.file}
-              label={note.file.slice(note.file.lastIndexOf('/') + 1).replace(/\.md$/, '')}
+              label={noteName(note.file)}
               onPress={() => {
                 void $.process.run(['open', obsidianUri(note.vaultRoot, note.file)])
               }}

@@ -7,8 +7,15 @@ export type TouchedNote = {
   at: number
 }
 
+/** The vault notes one tool call created or changed. */
+export type ToolChanges = Pick<TouchedNote, 'file' | 'vaultRoot'>[]
+
 declare module 'claude-code' {
   interface PluginState {
-    'open-in-obsidian': { notes: Shaped<TouchedNote[]> }
+    'open-in-obsidian': {
+      notes: Shaped<TouchedNote[]>
+      /** By tool_use_id, for the calls other than Write/Edit. */
+      changes: Shaped<Record<string, ToolChanges>>
+    }
   }
 }
