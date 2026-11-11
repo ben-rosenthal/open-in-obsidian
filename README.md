@@ -7,6 +7,7 @@ It exists because the Claude desktop app doesn't open `obsidian://` links when y
 ## What it does
 
 - **Inline button:** when Claude creates or edits a markdown file inside an Obsidian vault, an **Open in Obsidian** button appears right under that step in the conversation. This works for its Write and Edit tools and for everything else that can change a file: shell commands (`sed -i`, scripts, `>` redirects, `mv`, `cp`, the Obsidian CLI), MCP tools, and subagents. A step that changed several notes gets one button per note.
+- **End-of-turn band:** when Claude finishes a turn, the band just above the prompt shows an **Open … in Obsidian** button for every note changed since your last message, so you don't have to scroll back up to find them. It clears when you send your next message, or press **Dismiss**.
 - **`/obsidian`:** opens a side panel listing every vault note Claude touched this session, newest first, each one a button.
 - **No setup:** it finds the vault on its own by looking for the `.obsidian` folder above the edited file, so it works with any vault, or several.
 
@@ -50,6 +51,7 @@ What it still can't tell apart: a note that Obsidian Sync, or you in Obsidian, c
 
 ## Changelog
 
+- **0.4.0:** a band above the prompt with a button for each note changed since your last message.
 - **0.3.0:** buttons for notes changed by any tool, not just Write and Edit (shell commands, the Obsidian CLI, MCP tools, subagents, background commands), each credited to the call that made it when several run at once, and the `/obsidian` panel lists them too.
 
 ## License

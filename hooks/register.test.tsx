@@ -134,3 +134,30 @@ test("a subagent's notes go under its Agent row, a Write's included", async ($, 
 
   expect(await labels($, agentRow, 'Agent')).toEqual(['Open From bash in Obsidian', 'Open Written in Obsidian'])
 })
+
+async function bandLabels($: Parameters<Parameters<typeof test>[1]>[0], isWorking = false) {
+  const ui = await $.ui.mount({
+    plugin: 'open-in-obsidian',
+    component: 'AbovePrompt',
+    surface: 'desktop',
+    props: { hasSurvey: false, isCollapsed: false, isWorking, maxRows: 20 },
+  })
+  const found = (await ui.findAll({ type: 'Button' })).map(b => b.props.label)
+  await ui.unmount()
+  return found
+}
+
+test('the band above the prompt lists the notes changed since the last message', async ($, on) => {
+  engine(on, () => ['From bash'])
+  on('tool.call', () => ({ result: {} }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+
+  await $.tool.call({ tool: 'Bash', command: 'python3 tidy.py' })
+  await $.tool.call({ tool: 'Write', file_path: `${VAULT}/Notes/Written.md`, content: 'x' })
+
+  expect(await bandLabels($, true)).toEqual([])
+  expect(await bandLabels($)).toEqual(['Open From bash in Obsidian', 'Open Written in Obsidian', 'Dismiss'])
+
+  await $.prompt.submit({ text: 'next question', origin: { kind: 'composer' } })
+  expect(await bandLabels($)).toEqual([])
+})

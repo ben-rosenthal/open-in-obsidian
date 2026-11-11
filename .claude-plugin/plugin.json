@@ -1,6 +1,6 @@
 {
   "name": "open-in-obsidian",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Adds an \"Open in Obsidian\" button under every Claude Code step that creates or changes a note in an Obsidian vault",
   "author": { "name": "Ben Rosenthal" },
   "license": "MIT",

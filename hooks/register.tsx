@@ -15,6 +15,11 @@ const changes = atom({ plugin: 'open-in-obsidian', key: 'changes' } as const, {}
   shape: 'changes-1',
 })
 
+// The notes changed since the person's last message: the band above the prompt draws a button for each.
+const latest = atom({ plugin: 'open-in-obsidian', key: 'latest' } as const, [], {
+  shape: 'latest-1',
+})
+
 // Tools that never write vault notes: no scan after them. A subagent's notes are its own calls'.
 const SKIP = new Set([
   'Write', 'Edit', 'Read', 'Glob', 'Grep', 'LS', 'WebFetch', 'WebSearch', 'ToolSearch',
@@ -76,6 +81,10 @@ async function credit($: EngineInterface, call: Call, touched: TouchedNote[]): P
     })
   }
   await update($, notes, list => touched.reduce(remember, list))
+  await update($, latest, list => {
+    const merged = [...list, ...touched.map(({ file, vaultRoot }) => ({ file, vaultRoot }))]
+    return [...new Map(merged.map(n => [n.file, n])).values()]
+  })
   $.ui.log(`credited ${touched.map(n => n.file).join(', ')} to ${call.rows.join(', ')}`, { to: 'debug' })
 }
 
@@ -235,8 +244,11 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e))
 
   on('prompt.submit', async ($, e, next) => {
-    if (e.origin.kind === 'task-notification' && background.size > 0) {
-      await settleBackground($, e.text).catch(() => undefined)
+    if (e.origin.kind === 'task-notification') {
+      if (background.size > 0) await settleBackground($, e.text).catch(() => undefined)
+    } else {
+      // A new message from the person: the band starts over for the turn it begins.
+      await update($, latest, () => [])
     }
     return next(e)
   }).catch(($, e, next) => next(e))
@@ -279,6 +291,31 @@ export const register: Register = on => {
             />
           ))}
         </Box>
+      </Box>
+    )
+  }).catch(($, e, next) => next(e))
+
+  // At the bottom of the conversation: once the turn ends, a button for each note it changed.
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.props.hasSurvey || e.props.isWorking) return next(e)
+    const list = await read($, latest)
+    if (list.length === 0) return next(e)
+
+    const { Box, Button, Text } = $.ui.resolve(e)
+    return (
+      <Box flexDirection="row" flexWrap="wrap" gap={1} alignItems="center">
+        <Text dimColor>{list.length === 1 ? 'Note changed:' : 'Notes changed:'}</Text>
+        {list.map(({ file, vaultRoot }) => (
+          <Button
+            key={`latest-${file}`}
+            label={`Open ${noteName(file)} in Obsidian`}
+            variant="secondary"
+            onPress={() => {
+              void $.process.run(['open', obsidianUri(vaultRoot, file)])
+            }}
+          />
+        ))}
+        <Button key="latest-dismiss" label="Dismiss" variant="secondary" onPress={() => update($, latest, () => [])} />
       </Box>
     )
   }).catch(($, e, next) => next(e))

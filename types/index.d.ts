@@ -16,6 +16,8 @@ declare module 'claude-code' {
       notes: Shaped<TouchedNote[]>
       /** By tool_use_id, for the calls other than Write/Edit. */
       changes: Shaped<Record<string, ToolChanges>>
+      /** The notes changed since the person's last message, for the band above the prompt. */
+      latest: Shaped<ToolChanges>
     }
   }
 }
